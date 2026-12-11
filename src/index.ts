@@ -7,6 +7,8 @@ import WebSocket, { WebSocketServer } from "ws";
 import { platform } from "./platform";
 import { parse_cli_options, CliOptions } from "./cli";
 import { create_logger, Logger } from "./logger";
+import { WxRequestNetwork } from "./wx-request-network";
+import { RequestDetailsStore } from "./wx-network-details";
 
 const codex = require("./third-party/RemoteDebugCodex.js");
 const messageProto = require("./third-party/WARemoteDebugProtobuf.js");
@@ -41,8 +43,10 @@ type DebugClientState = {
     appid: string | null;
     messageCount: number;
     probed: boolean;
+    ready: boolean;
     // jscontext id -> name, as announced through addJsContext
     jsContexts: Map<string, string>;
+    wxNetwork: WxRequestNetwork;
 };
 
 const HOOK_MATCH_TIMEOUT_MS = 60 * 1000;
@@ -153,6 +157,8 @@ const debugServer = (
     let messageCounter = 0;
     let miniappConnectionCounter = 0;
     const clientStates = new Map<WebSocket, DebugClientState>();
+    const requestDetails = new RequestDetailsStore();
+    let rootNetworkOptions: object | undefined;
     const seenCdpEvents = new Set<string>();
 
     const sendWrappedDebugMessage = (
@@ -748,7 +754,6 @@ const debugServer = (
     // page realm, so the hook is evaluated in the page and patches the game
     // objects it finds on the frame window
     const FRAME_CHANNEL_INTERVAL_MS = 1000;
-    const FRAME_INSTALL_RECHECK_EVERY = 5;
     const FRAME_DRAIN_INTERVAL_MS = 500;
     let frameChannelTimer: NodeJS.Timeout | null = null;
     let frameDrainTimer: NodeJS.Timeout | null = null;
@@ -757,8 +762,6 @@ const debugServer = (
     let frameInstallSentAt = 0;
     let frameDrainSentAt = 0;
     const FRAME_EVALUATION_TIMEOUT_MS = 4000;
-    let frameInstalled = false;
-    let frameTick = 0;
     let frameLastStatus: string | null = null;
 
     const buildFrameInjectionExpression = (appid: string, source: string) =>
@@ -879,8 +882,6 @@ const debugServer = (
         }
         frameInstallInFlight = false;
         frameDrainInFlight = false;
-        frameInstalled = false;
-        frameTick = 0;
         frameLastStatus = null;
     };
 
@@ -895,12 +896,6 @@ const debugServer = (
                 !hookCdpClient ||
                 hookCdpClient.readyState !== WebSocket.OPEN
             ) {
-                return;
-            }
-            frameTick += 1;
-            // once the hook is in place the game may still reload / rebuild
-            // its engine objects, so keep re-checking at a lower rate
-            if (frameInstalled && frameTick % FRAME_INSTALL_RECHECK_EVERY !== 0) {
                 return;
             }
             if (
@@ -946,7 +941,12 @@ const debugServer = (
             return;
         }
         if (value.startsWith("installed:")) {
-            frameInstalled = true;
+            // the game context is ready and the hook is in place: inject only
+            // once, stop the install polling and keep the drain running
+            if (frameChannelTimer) {
+                clearInterval(frameChannelTimer);
+                frameChannelTimer = null;
+            }
             startFrameDrain();
             if (value !== frameLastStatus) {
                 frameLastStatus = value;
@@ -1460,9 +1460,11 @@ const debugServer = (
         if (clientState) {
             clientState.messageCount += 1;
         }
-        logger.main_debug(
-            `[miniapp] client received raw message (hex): ${bufferToHexString(message)}`,
-        );
+        if (options.debugMain) {
+            logger.main_debug(
+                `[miniapp] client received raw message (hex): ${bufferToHexString(message)}`,
+            );
+        }
         let unwrappedData: any = null;
         try {
             const decodedData =
@@ -1478,6 +1480,13 @@ const debugServer = (
 
         if (unwrappedData === null) {
             return;
+        }
+
+        if (clientState && !clientState.ready) {
+            clientState.ready = true;
+            if (rootNetworkOptions) {
+                clientState.wxNetwork.replayEnable(rootNetworkOptions);
+            }
         }
 
         if (clientState && clientState.messageCount === 1) {
@@ -1520,7 +1529,9 @@ const debugServer = (
                     handleHookCdpMessage(payload, true);
                 } else {
                     // need to proxy to CDP client
-                    debugMessageEmitter.emit("cdpmessage", payload);
+                    if (!state?.wxNetwork.onEvent(payload)) {
+                        debugMessageEmitter.emit("cdpmessage", payload);
+                    }
                 }
             }
             return;
@@ -1591,7 +1602,13 @@ const debugServer = (
             appid: null,
             messageCount: 0,
             probed: false,
+            ready: false,
             jsContexts: new Map<string, string>(),
+            wxNetwork: new WxRequestNetwork(
+                (message) => sendChromeDevtoolsMessage(ws, message, ""),
+                (message) => debugMessageEmitter.emit("cdpmessage", message),
+                requestDetails,
+            ),
         };
         clientStates.set(ws, state);
         if (
@@ -1610,6 +1627,7 @@ const debugServer = (
             logger.error("[miniapp] miniapp client err:", err);
         });
         ws.on("close", (code: number, reason: Buffer) => {
+            state.wxNetwork.close();
             clientStates.delete(ws);
             if (targetMiniappClient === ws) {
                 // the debug connection is gone, so every jscontext it exposed
@@ -1669,16 +1687,49 @@ const debugServer = (
 
     debugMessageEmitter.on(
         "proxymessage",
-        (data: { message: string; jscontext_id?: string }) => {
+        (data: { message: string | Buffer; jscontext_id?: string; reply?: (response: string) => void }) => {
+            const message = data.message.toString();
+            if (!data.jscontext_id) {
+                try {
+                    const command = JSON.parse(message);
+                    const details = requestDetails.reply(command);
+                    const reply = data.reply;
+                    if (details && reply) {
+                        if (details instanceof Promise) {
+                            void details.then(response => reply(JSON.stringify(response)));
+                        } else {
+                            reply(JSON.stringify(details));
+                        }
+                        return;
+                    }
+                    if (!command?.sessionId && command?.method === "Network.enable") {
+                        rootNetworkOptions = command.params ?? {};
+                    } else if (!command?.sessionId && command?.method === "Network.disable") {
+                        rootNetworkOptions = undefined;
+                    }
+                } catch {
+                    // Preserve the proxy's existing handling of non-CDP input.
+                }
+            }
             wss.clients.forEach((client) => {
                 sendChromeDevtoolsMessage(
                     client,
-                    data.message,
+                    message,
                     data.jscontext_id ?? "",
                 );
+                const state = clientStates.get(client);
+                if (!data.jscontext_id && state?.ready) {
+                    state.wxNetwork.onCommand(message);
+                }
             });
         },
     );
+    debugMessageEmitter.on("cdpidle", () => {
+        rootNetworkOptions = undefined;
+        for (const state of clientStates.values()) {
+            state.wxNetwork.stopRecording();
+        }
+    });
     return wss;
 };
 
@@ -1691,18 +1742,26 @@ const proxyServer = (options: CliOptions, logger: Logger): WebSocketServer => {
         `[server] link: devtools://devtools/bundled/inspector.html?ws=127.0.0.1:${options.cdpPort}`,
     );
 
-    const onMessage = (message: string) => {
-        debugMessageEmitter.emit("proxymessage", { message });
-    };
-
     wss.on("connection", (ws: WebSocket) => {
         logger.info("[cdp] CDP client connected");
-        ws.on("message", onMessage);
+        ws.on("message", (message) => {
+            debugMessageEmitter.emit("proxymessage", {
+                message,
+                reply: (response: string) => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(response);
+                    }
+                },
+            });
+        });
         ws.on("error", (err) => {
             logger.error("[cdp] CDP client err:", err);
         });
         ws.on("close", () => {
             logger.info("[cdp] CDP client disconnected");
+            if (wss.clients.size === 0) {
+                debugMessageEmitter.emit("cdpidle");
+            }
         });
     });
 
